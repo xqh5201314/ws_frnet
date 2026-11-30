@@ -44,9 +44,22 @@ rosbag play --loop --rate 0.5 samples/nuscenes_scene_0916/nuscenes_scene_0916.ba
 
 样例使用 `interpolation_stride: 1` 完整补点。把 `onnx_path` 指向 `frnet.onnx` 即可用原始引擎做同点数对照。
 
-`use_cuda_graph:=true` 可在连续帧的点数、网格数和显存地址一致时复用推理图。本场景 399 帧的点数和网格数组合各不相同，样例启动采用默认的普通提交路径。[同输入实测](../../bug_log/nuscenes_scene_0916/BUG_ANALYSIS_nuscenes_scene_0916.md#完整补点下的算子与-cuda-graph-实测)
+`use_cuda_graph:=true` 已支持**无损 Shape Bucketing（1024 点 / 512 格步长）与共享显存多桶 CUDA Graph 缓存**。本场景 399 帧虽有 399 组不同的点数与网格数，但仅需捕获 5 个桶即可实现 **97.5% Graph 命中率**，41 帧 mIoU 完全无损（`66.94%`），端到端 P50 再降约 `0.4 ms`。
 
-更新原始 ONNX 后，可用安装了 `onnx` 的 Python 重新生成优化版。节点会按新模型构建 FP16 缓存。
+如需进一步压缩延迟与引擎体积，可使用本目录的 40 帧标定表 `calib_scales.json` 导出 42 层敏感保护显式 INT8 模型，并以 `trt_precision:=int8 use_cuda_graph:=true` 启动（相对 FP16 推理/总耗时再降约 8%，41 帧 mIoU `66.84%`，仅 −0.10 pp）：
+
+```bash
+python3 src/lidar_frnet_ros1/scripts/quantize_frnet_onnx.py \
+  "$sample/frnet_fused.onnx" "$sample/calib_scales.json" "$sample/frnet_fused_int8_sens.onnx"
+
+roslaunch lidar_frnet_ros1 lidar_frnet.launch \
+  onnx_path:="$sample/frnet_fused_int8_sens.onnx" \
+  config_file:="$sample/frnet_nuscenes.yaml" \
+  input_pointcloud:=/nuscenes/lidar_top \
+  use_voxel_grid:=false trt_precision:=int8 use_cuda_graph:=true
+```
+
+更新原始 ONNX 后，可用安装了 `onnx` 和 `numpy` 的 Python 重新生成优化版。节点会按新模型自动构建缓存。
 
 ```bash
 python3 src/lidar_frnet_ros1/scripts/optimize_frnet_onnx.py \

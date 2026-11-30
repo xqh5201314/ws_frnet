@@ -74,8 +74,9 @@ TrtCommonConfig::TrtCommonConfig(
   if (onnx_path.empty()) {
     throw std::runtime_error("Set onnx_path to the FRNet ONNX file for the configured sensor.");
   }
-  if (precision != "fp16" && precision != "FP16" && precision != "fp32" && precision != "FP32") {
-    throw std::runtime_error("trt_precision must be fp16 or fp32.");
+  if (precision != "fp16" && precision != "FP16" && precision != "fp32" && precision != "FP32" &&
+      precision != "int8" && precision != "INT8") {
+    throw std::runtime_error("trt_precision must be fp16, int8, or fp32.");
   }
   engine_path = onnx_path + "." + precision + ".engine";
 }
@@ -94,13 +95,53 @@ TrtCommon::TrtCommon(const TrtCommonConfig & config)
 
 TrtCommon::~TrtCommon()
 {
-  resetCudaGraph();
+  resetCudaGraphs();
+  context_.reset();
+  if (shared_device_mem_) {
+    cudaFree(shared_device_mem_);
+    shared_device_mem_ = nullptr;
+    shared_device_mem_size_ = 0;
+  }
+}
+
+bool TrtCommon::initContexts()
+{
+  resetCudaGraphs();
+  context_.reset();
+  if (shared_device_mem_) {
+    cudaFree(shared_device_mem_);
+    shared_device_mem_ = nullptr;
+    shared_device_mem_size_ = 0;
+  }
+  if (!engine_) return false;
+  if (graph_enabled_) {
+    const auto bytes = engine_->getDeviceMemorySizeV2();
+    if (bytes > 0) {
+      if (cudaMalloc(&shared_device_mem_, bytes) != cudaSuccess) {
+        ROS_WARN("Failed to allocate shared TensorRT activation memory for CUDA Graph cache.");
+        graph_enabled_ = false;
+      } else {
+        shared_device_mem_size_ = bytes;
+      }
+    }
+  }
+  if (graph_enabled_) {
+    context_.reset(engine_->createExecutionContextWithoutDeviceMemory());
+    if (context_ && shared_device_mem_) {
+      context_->setDeviceMemoryV2(shared_device_mem_, shared_device_mem_size_);
+    }
+  } else {
+    context_.reset(engine_->createExecutionContext());
+  }
+  return context_ != nullptr;
 }
 
 bool TrtCommon::setup(
   const std::vector<ProfileDims> & profile_dims, const std::vector<NetworkIO> & network_io)
 {
-  resetCudaGraph();
+  resetCudaGraphs();
+  tensor_addresses_.clear();
+  active_shapes_.clear();
   graph_enabled_ = config_.use_cuda_graph;
   if (!initLibNvInferPlugins(&logger_, "")) {
     ROS_ERROR("Failed to initialize TensorRT standard plugins.");
@@ -113,8 +154,7 @@ bool TrtCommon::setup(
     const bool model_updated = !error &&
       std::filesystem::last_write_time(config_.engine_path, error) < model_time && !error;
     if (!model_updated && loadEngine() && validateEngine(profile_dims, network_io)) {
-      context_.reset(engine_->createExecutionContext());
-      if (context_) {
+      if (initContexts()) {
         ROS_INFO_STREAM("Using TensorRT engine: " << config_.engine_path);
         return true;
       }
@@ -135,8 +175,7 @@ bool TrtCommon::setup(
     !validateEngine(profile_dims, network_io)) {
     return false;
   }
-  context_.reset(engine_->createExecutionContext());
-  return context_ && saveEngine(*plan);
+  return initContexts() && saveEngine(*plan);
 }
 
 std::unique_ptr<nvinfer1::IHostMemory> TrtCommon::buildEngine(
@@ -188,6 +227,9 @@ std::unique_ptr<nvinfer1::IHostMemory> TrtCommon::buildEngine(
   config->setMemoryPoolLimit(nvinfer1::MemoryPoolType::kWORKSPACE, config_.workspace_size);
   config->setBuilderOptimizationLevel(4);
   if (config_.precision == "fp16" || config_.precision == "FP16") {
+    config->setFlag(nvinfer1::BuilderFlag::kFP16);
+  } else if (config_.precision == "int8" || config_.precision == "INT8") {
+    config->setFlag(nvinfer1::BuilderFlag::kINT8);
     config->setFlag(nvinfer1::BuilderFlag::kFP16);
   }
 
@@ -312,15 +354,43 @@ bool TrtCommon::validateEngine(
 
 nvinfer1::Dims TrtCommon::outputShape() const
 {
+  if (graph_enabled_) {
+    const auto it = graph_cache_.find(active_key_);
+    if (it != graph_cache_.end() && it->second.output_shape.nbDims > 0) {
+      return it->second.output_shape;
+    }
+    const auto pt_it = active_shapes_.find("points");
+    if (pt_it != active_shapes_.end() && pt_it->second.nbDims == 2 && engine_) {
+      auto out_dims = engine_->getTensorShape(output_tensor_name_.c_str());
+      if (out_dims.nbDims == 2) {
+        out_dims.d[0] = pt_it->second.d[0];
+        return out_dims;
+      }
+    }
+  }
   return context_->getTensorShape(output_tensor_name_.c_str());
+}
+
+std::size_t TrtCommon::cachedGraphCount() const
+{
+  std::size_t count = 0;
+  for (const auto & kv : graph_cache_) {
+    if (kv.second.exec != nullptr) ++count;
+  }
+  return count;
 }
 
 bool TrtCommon::setInputShape(const std::string & name, nvinfer1::Dims dims)
 {
   if (!context_) return false;
   if (graph_enabled_) {
-    if (same_dims(context_->getTensorShape(name.c_str()), dims)) return true;
-    resetCudaGraph();
+    active_shapes_[name] = dims;
+    if (name == "points" && dims.nbDims >= 1) {
+      active_key_.first = dims.d[0];
+    } else if (name == "voxel_coors" && dims.nbDims >= 1) {
+      active_key_.second = dims.d[0];
+    }
+    return true;
   }
   return context_->setInputShape(name.c_str(), dims);
 }
@@ -329,10 +399,29 @@ bool TrtCommon::setTensorAddress(const std::string & name, void * data)
 {
   if (!context_) return false;
   if (graph_enabled_) {
-    if (context_->getTensorAddress(name.c_str()) == data && data) return true;
-    resetCudaGraph();
+    const auto it = tensor_addresses_.find(name);
+    if (it != tensor_addresses_.end() && it->second == data && data) return true;
+    tensor_addresses_[name] = data;
+    resetCudaGraphs();
   }
   return context_->setTensorAddress(name.c_str(), data);
+}
+
+std::unique_ptr<nvinfer1::IExecutionContext> TrtCommon::createBoundContext()
+{
+  std::unique_ptr<nvinfer1::IExecutionContext> ctx(
+    engine_->createExecutionContextWithoutDeviceMemory());
+  if (!ctx) return nullptr;
+  if (shared_device_mem_) {
+    ctx->setDeviceMemoryV2(shared_device_mem_, shared_device_mem_size_);
+  }
+  for (const auto & kv : tensor_addresses_) {
+    if (!ctx->setTensorAddress(kv.first.c_str(), kv.second)) return nullptr;
+  }
+  for (const auto & kv : active_shapes_) {
+    if (!ctx->setInputShape(kv.first.c_str(), kv.second)) return nullptr;
+  }
+  return ctx;
 }
 
 bool TrtCommon::enqueueV3(cudaStream_t stream)
@@ -341,45 +430,77 @@ bool TrtCommon::enqueueV3(cudaStream_t stream)
   if (!graph_enabled_) return context_->enqueueV3(stream);
 
   if (graph_stream_ != stream) {
-    resetCudaGraph();
+    resetCudaGraphs();
     graph_stream_ = stream;
   }
-  if (!graph_warmed_up_) {
-    // TensorRT updates its internal state on the first enqueue after a shape change.
-    graph_warmed_up_ = context_->enqueueV3(stream);
-    return graph_warmed_up_;
+
+  constexpr std::size_t max_cached_buckets = 32;
+  auto it = graph_cache_.find(active_key_);
+  if (it == graph_cache_.end()) {
+    if (graph_cache_.size() >= max_cached_buckets) {
+      resetCudaGraphs();
+    }
+    auto ctx = createBoundContext();
+    if (!ctx) {
+      graph_enabled_ = false;
+      return context_->enqueueV3(stream);
+    }
+    BucketGraph entry;
+    entry.output_shape = ctx->getTensorShape(output_tensor_name_.c_str());
+    entry.ctx = std::move(ctx);
+    it = graph_cache_.emplace(active_key_, std::move(entry)).first;
   }
-  if ((cuda_graph_ || captureCudaGraph(stream)) && cudaGraphLaunch(cuda_graph_, stream) == cudaSuccess) {
+
+  auto & entry = it->second;
+  if (entry.exec != nullptr) {
+    if (cudaGraphLaunch(entry.exec, stream) == cudaSuccess) {
+      return true;
+    }
+  } else if (!entry.warmed_up) {
+    // TensorRT updates internal state on the first enqueue for a bucket shape.
+    entry.warmed_up = entry.ctx->enqueueV3(stream);
+    return entry.warmed_up;
+  } else if (captureCudaGraph(entry, stream) && cudaGraphLaunch(entry.exec, stream) == cudaSuccess) {
     return true;
   }
-  resetCudaGraph();
+
+  resetCudaGraphs();
   cudaGetLastError();  // Clear the handled Graph error before enqueuing normally.
   graph_enabled_ = false;
+  for (const auto & kv : active_shapes_) {
+    context_->setInputShape(kv.first.c_str(), kv.second);
+  }
   ROS_WARN("CUDA Graph is unavailable. Using TensorRT enqueueV3 for this engine.");
   return context_->enqueueV3(stream);
 }
 
-void TrtCommon::resetCudaGraph()
+void TrtCommon::resetCudaGraphs()
 {
-  if (cuda_graph_) {
-    cudaGraphExecDestroy(cuda_graph_);
-    cuda_graph_ = nullptr;
+  for (auto & kv : graph_cache_) {
+    if (kv.second.exec) {
+      cudaGraphExecDestroy(kv.second.exec);
+      kv.second.exec = nullptr;
+    }
   }
-  graph_warmed_up_ = false;
+  graph_cache_.clear();
 }
 
-bool TrtCommon::captureCudaGraph(cudaStream_t stream)
+bool TrtCommon::captureCudaGraph(BucketGraph & entry, cudaStream_t stream)
 {
-  if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+  if (!entry.ctx ||
+      cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
     return false;
   }
-  const bool enqueued = context_->enqueueV3(stream);
+  const bool enqueued = entry.ctx->enqueueV3(stream);
   cudaGraph_t graph = nullptr;
   const auto status = cudaStreamEndCapture(stream, &graph);
   if (status == cudaSuccess && enqueued && graph &&
-      cudaGraphInstantiate(&cuda_graph_, graph, 0) == cudaSuccess) {
+      cudaGraphInstantiate(&entry.exec, graph, 0) == cudaSuccess) {
     cudaGraphDestroy(graph);
-    ROS_INFO_ONCE("Captured FRNet CUDA Graph for repeated input shapes.");
+    ROS_INFO(
+      "Captured FRNet CUDA Graph bucket (N=%lld, U=%lld, cached=%zu).",
+      static_cast<long long>(active_key_.first), static_cast<long long>(active_key_.second),
+      cachedGraphCount());
     return true;
   }
   if (graph) cudaGraphDestroy(graph);

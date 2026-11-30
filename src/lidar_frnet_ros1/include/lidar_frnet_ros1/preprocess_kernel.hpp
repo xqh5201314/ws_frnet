@@ -65,6 +65,15 @@ public:
     int64_t * output_voxel_coors, int64_t * output_inverse_map);
 
   /**
+   * @brief Losslessly pad (num_points, num_voxels) up to (target_points, target_voxels) for
+   *        bucketed CUDA Graph reuse by duplicating a single-point voxel.
+   * @return true if padded (or already at target size), false if no singleton voxel was found.
+   */
+  bool padToBucket(
+    uint32_t num_points, uint32_t num_voxels, uint32_t target_points, uint32_t target_voxels,
+    float * points, int64_t * coors, int64_t * voxel_coors, int64_t * inverse_map);
+
+  /**
    * @brief Project points to 2D frustum coordinates and optionally write compact point copy.
    *
    * Filters points inside ego crop box when enabled. Dispatches to templated implementation by
@@ -120,7 +129,10 @@ private:
   cuda_utils::CudaUniquePtr<int64_t> sorted_indices_;
   cuda_utils::CudaUniquePtr<int64_t> labels_;
   cuda_utils::CudaUniquePtr<uint8_t> cub_storage_;
-  cuda_utils::CudaHostUniquePtr<int64_t> last_label_h_;
+  cuda_utils::CudaUniquePtr<int64_t> meta_d_;      // [last_label, singleton_pt, singleton_voxel]
+  cuda_utils::CudaHostUniquePtr<int64_t> meta_h_;  // pinned readback for meta_d_
+  int64_t singleton_pt_{-1};
+  int64_t singleton_voxel_{-1};
   size_t cub_storage_bytes_{0};
 };
 

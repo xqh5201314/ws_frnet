@@ -124,9 +124,40 @@ FRNet 在点与视锥特征之间反复融合，先从视锥取回上下文给�
 
 单帧同输入（52,560 点）与原引擎类别一致率为 **99.9182%**，logit 中位绝对误差 `0.027`，零 NaN/Inf；`compute-sanitizer --tool memcheck` 报告 **0 errors**；`trtexec --useCudaGraph` 通过捕获与回放（Enqueue P50 = `0.019 ms`，88.41 QPS）；包内回归测试全部通过。
 
+### 8 无损 Shape Bucketing + 多桶 CUDA Graph 缓存（2026-11-30）
+
+真实点云流每帧的有效点数 $N$ 和非空视锥格数 $U$ 均动态变化（nuScenes 399 帧存在 399 组不同 $(N, U)$），原有单形 CUDA Graph 缓存每帧都会失效并退化为重捕获。本轮在 `use_cuda_graph:=true` 时引入**数学无损的 Shape Bucketing 与共享显存多桶 CUDA Graph 缓存**（默认 `use_cuda_graph:=false` 时零开销、路径不变）：
+
+1. **零额外同步采集单点体素 + 无损桶对齐**（[preprocess_kernel.cu](../src/lidar_frnet_ros1/lib/preprocess/preprocess_kernel.cu) · [lidar_frnet.cpp](../src/lidar_frnet_ros1/lib/lidar_frnet.cpp)）：
+   - `mapVoxels_kernel` 在一次 `atomicCAS` 中记录任意一个仅含单个点的体素 $(p_0, u_0)$，与 `last_label` 同一次 24B 锁页 D2H 读回（不增加流同步）。
+   - 开启 CUDA Graph 时，将 $N$ 向上对齐到 `1024` 倍数、$U$ 向上对齐到 `512` 倍数（满足 $N_{\text{bucket}} - N \ge U_{\text{bucket}} - U$），通过 `padToBucket_kernel` 将多余填充点与填充体素复制为 $(p_0, u_0)$ 的副本。由于副本与单点体素坐标、特征完全一致，体素均值、最大池化、`ScatterND` 及全部 2D 特征图在数学上与真实点云**完全等价**；后处理仍按真实 `num_points_` 截断输出。
+2. **零额外显存的多桶 Graph 缓存**（[tensorrt_wrapper.cpp](../src/lidar_frnet_ros1/src/tensorrt_wrapper.cpp)）：
+   - 按 `(N_bucket, U_bucket)` 缓存最多 32 个独立的 `(IExecutionContext, cudaGraphExec_t)`，所有桶通过 `createExecutionContextWithoutDeviceMemory()` + `setDeviceMemoryV2()` 共享同一块激活显存（0 额外 GPU 显存增长）。
+   - 桶步长实测对比：`4096/1024` 虽仅需 2 个桶，但平均 `+9%` 无效填充点数会增加约 `0.4 ms` 点级计算；收紧为 `1024/512` 后，平均填充 `<1%`，399 帧仅捕获 **5 个桶**（`(56320,13824)`、`(55296,13312)`、`(54272,13312)`、`(54272,12800)`、`(53248,12800)`），Graph 命中率 **97.5%**。
+
+### 9 真实帧标定显式 Q/DQ INT8 / FP8 量化实验（2026-11-30）
+
+在 nuScenes 场景按步长 10 均匀抽取 40 帧真实预处理张量（[calib_scales.json](../samples/nuscenes_scene_0916/calib_scales.json)），对 `frnet_fused.onnx` 全部 59 个 Conv / MatMul 输入采集 `max`、`p9999`、`p999` 和 KL 散度阈值，并通过 [quantize_frnet_onnx.py](../src/lidar_frnet_ros1/scripts/quantize_frnet_onnx.py) 插入显式 ONNX `QuantizeLinear / DequantizeLinear` 节点，同时在 `TrtCommon` 新增 `trt_precision: int8` 原生支持（构建时同时开启 `kINT8 + kFP16` 并缓存为 `.int8.engine`）。
+
+**399 帧交替 A/B 实测（每组均与同轮 FP16 `frnet_fused, graph=0` 交替对比，消除温控波动）与 41 帧 12 类 mIoU：**
+
+| 方案 | 引擎大小 | 推理 P50（相对同轮 FP16） | 总耗时 P50（相对同轮 FP16） | 41 帧 mIoU（Δ） | 准确率（Δ） | 备注 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| FP16 基线 (`graph=0`) | 24.0 MiB | 9.97–10.47 ms | 11.72–12.46 ms | **66.95%** | **91.86%** | 温态基准 |
+| FP16 + 多桶 CUDA Graph (`1024/512`) | 24.0 MiB | **−0.31 ms (−2.9%)** | **−0.41 ms (−3.3%)** | **66.94%** (−0.002 pp) | **91.86%** (+0.0004 pp) | 完全无损，5 桶命中率 97.5% |
+| INT8 PTQ — KL 散度（62 层含 GEMM） | 16.0 MiB | −1.21 ms (−11.4%) | — | 7.78% (−59.17 pp) | — | >70% 精确零值导致 KL 阈值崩塌 |
+| INT8 PTQ — `p9999`（54 层含 GEMM） | 18.0 MiB | −0.85 ms (−8.0%) | — | 55.00% (−11.95 pp) | 80.99% | `Concat_53` 峰值截断 + 体素编码器敏感 |
+| FP8 E4M3FN PTQ（54 层, `max`） | 30.0 MiB | +3.41 ms (+32.0%) | — | 39.43% (−27.52 pp) | — | TRT 10 未充分融合 FP8 Q/DQ Conv |
+| INT8 PTQ — 48 层 Conv `max` | 16.9 MiB | **−1.08 ms (−11.4%)** | **−1.23 ms (−11.2%)** | 62.84% (−4.11 pp) | 90.31% (−1.55 pp) | `truck`/`sidewalk` 掉点明显 |
+| **INT8 PTQ — 42 层敏感保护 `max`** | **18.8 MiB** | **−0.33 ms (−3.4%)** | **−0.55 ms (−4.7%)** | **66.84%** (−0.10 pp) | **91.77%** (−0.10 pp) | 保护 `stem.0`、`fuse_layer1/2` 与 3 处桥接 Conv |
+| **42 层敏感保护 INT8 + 多桶 CUDA Graph** | **18.8 MiB** | **−0.78 ms (−7.8%)** | **−0.99 ms (−8.3%)** | **66.84%** (−0.10 pp) | **91.77%** (−0.10 pp) | **推荐 PTQ 组合**（`10.09 → 9.31 ms` / 总 `11.89 → 10.91 ms`） |
+| 48 层 Conv INT8 + 多桶 CUDA Graph | 16.9 MiB | **−1.60 ms (−15.9%)** | **−1.65 ms (−14.0%)** | 62.85% (−4.10 pp) | 90.32% (−1.55 pp) | QAT 恢复 `fuse_layer1` 后的加速上限参考 |
+
+核心结论：FRNet 的 2D 特征图高度稀疏且 `Concat_53` 拼接了 5 个量级差异悬殊的金字塔尺度；在无训练 PTQ 下，保留 6 个敏感入口/融合/桥接 Conv 与 Attention 为 FP16、将其余 42 层 Backbone Conv 量化为 INT8（`max` 标定）并叠加多桶 CUDA Graph，可在 **仅 −0.10 pp mIoU** 损失下再降 **~8% 推理与端到端延迟** 并缩减 **21.5%** 引擎体积；若需完全无损则直接启用 **FP16 + `use_cuda_graph:=true`**；若希望无损拿到完整 `−1.60 ms` 加速则需结合 QAT 对 `fuse_layer1/conv` 进行量化感知微调。
+
 ## 产物和复现
 
-样例目录已部署最新融合版 [frnet_fused.onnx](../samples/nuscenes_scene_0916/frnet_fused.onnx) 及其 FP16 引擎 [frnet_fused.onnx.fp16.engine](../samples/nuscenes_scene_0916/frnet_fused.onnx.fp16.engine)（同时保留 `frnet.onnx` 与 `frnet_frustum_max.onnx` 供对照）。包的回归测试全部通过。若重新导出同结构的 17 类模型，可在安装了 `onnx` 和 `numpy` 的 Python 环境中运行转换脚本，TensorRT 节点会为新模型自动构建缓存。[回归测试](../src/lidar_frnet_ros1/test/frnet_regression_test.cpp)
+样例目录已部署融合版 [frnet_fused.onnx](../samples/nuscenes_scene_0916/frnet_fused.onnx) 与 40 帧标定表 [calib_scales.json](../samples/nuscenes_scene_0916/calib_scales.json)（同时保留 `frnet.onnx` 与 `frnet_frustum_max.onnx` 供对照，`.engine` 文件按本机自动构建且不提交仓库）。包内全部 6 项回归测试（含 `PreprocessCuda.PadsBucketLosslessly`）及 `compute-sanitizer --tool memcheck`（0 errors）全部通过。[回归测试](../src/lidar_frnet_ros1/test/frnet_regression_test.cpp)
 
 ```bash
 cd /home/xqh/perception/ws_frnet
@@ -134,11 +165,21 @@ source /home/xqh/env/cuda12_trt10.sh
 source devel/setup.bash
 
 sample="$PWD/samples/nuscenes_scene_0916"
+# 1) 完全无损 FP16 + 无损多桶 CUDA Graph
 roslaunch lidar_frnet_ros1 lidar_frnet.launch \
   onnx_path:="$sample/frnet_fused.onnx" \
   config_file:="$sample/frnet_nuscenes.yaml" \
   input_pointcloud:=/nuscenes/lidar_top \
-  use_voxel_grid:=false interpolation_stride:=1 use_cuda_graph:=false
+  use_voxel_grid:=false interpolation_stride:=1 use_cuda_graph:=true
+
+# 2) 可选：生成 42 层敏感保护 INT8 ONNX 并以 trt_precision:=int8 + 多桶 CUDA Graph 启动
+python3 src/lidar_frnet_ros1/scripts/quantize_frnet_onnx.py \
+  "$sample/frnet_fused.onnx" "$sample/calib_scales.json" "$sample/frnet_fused_int8_sens.onnx"
+roslaunch lidar_frnet_ros1 lidar_frnet.launch \
+  onnx_path:="$sample/frnet_fused_int8_sens.onnx" \
+  config_file:="$sample/frnet_nuscenes.yaml" \
+  input_pointcloud:=/nuscenes/lidar_top \
+  use_voxel_grid:=false interpolation_stride:=1 trt_precision:=int8 use_cuda_graph:=true
 ```
 
 另一终端载入相同环境后运行 `rosbag play --loop --rate 0.5 samples/nuscenes_scene_0916/nuscenes_scene_0916.bag`。对照时把 `onnx_path` 指向样例目录的 `frnet.onnx`，按点云时间戳匹配完整回放。精度按时间戳和 XYZ 对齐 41 帧标注计算 mIoU，并比较整包 399 帧同输入下的预测类别。[回放指令与标注说明](../samples/nuscenes_scene_0916/README.md)

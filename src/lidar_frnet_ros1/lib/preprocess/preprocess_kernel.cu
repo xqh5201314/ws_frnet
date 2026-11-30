@@ -50,7 +50,8 @@ PreprocessCuda::PreprocessCuda(const utils::NetworkParams & params, cudaStream_t
   sorted_keys_(cuda_utils::make_unique<int64_t>(max_points_)),
   sorted_indices_(cuda_utils::make_unique<int64_t>(max_points_)),
   labels_(cuda_utils::make_unique<int64_t>(max_points_)),
-  last_label_h_(cuda_utils::make_host_unique<int64_t>(1))
+  meta_d_(cuda_utils::make_unique<int64_t>(3)),
+  meta_h_(cuda_utils::make_host_unique<int64_t>(3))
 {
   size_t sort_bytes = 0;
   size_t scan_bytes = 0;
@@ -431,7 +432,7 @@ __global__ void markNewVoxels_kernel(const int64_t * keys, uint32_t num_points, 
 __global__ void mapVoxels_kernel(
   const int64_t * coors, const int64_t * keys, const int64_t * sorted_indices,
   const int64_t * labels, uint32_t num_points, uint32_t max_voxels, int64_t * voxel_coors,
-  int64_t * inverse_map)
+  int64_t * inverse_map, int64_t * meta_out)
 {
   const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_points) return;
@@ -439,10 +440,59 @@ __global__ void mapVoxels_kernel(
   const auto source = sorted_indices[i];
   const auto label = labels[i];
   inverse_map[source] = label;
-  if (label < max_voxels && (i == 0 || keys[i] != keys[i - 1])) {
+  const bool is_first = (i == 0 || keys[i] != keys[i - 1]);
+  if (label < max_voxels && is_first) {
     voxel_coors[3 * label] = coors[3 * source];
     voxel_coors[3 * label + 1] = coors[3 * source + 1];
     voxel_coors[3 * label + 2] = coors[3 * source + 2];
+    const bool is_last = (i + 1 == num_points || keys[i] != keys[i + 1]);
+    if (is_last && atomicCAS(reinterpret_cast<unsigned long long *>(meta_out + 1),
+                             static_cast<unsigned long long>(-1LL),
+                             static_cast<unsigned long long>(source)) ==
+                       static_cast<unsigned long long>(-1LL)) {
+      meta_out[2] = label;
+    }
+  }
+  if (i + 1 == num_points) {
+    meta_out[0] = label;
+  }
+}
+
+__global__ void padToBucket_kernel(
+  uint32_t num_points, uint32_t num_voxels, uint32_t target_points, uint32_t target_voxels,
+  int64_t p0, int64_t u0, float * points, int64_t * coors, int64_t * voxel_coors,
+  int64_t * inverse_map)
+{
+  const uint32_t pad_pts = target_points - num_points;
+  const uint32_t pad_vox = target_voxels - num_voxels;
+  const uint32_t j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= pad_pts) return;
+
+  const float px = points[p0 * 4 + 0];
+  const float py = points[p0 * 4 + 1];
+  const float pz = points[p0 * 4 + 2];
+  const float pi = points[p0 * 4 + 3];
+  const int64_t c0 = coors[p0 * 3 + 0];
+  const int64_t c1 = coors[p0 * 3 + 1];
+  const int64_t c2 = coors[p0 * 3 + 2];
+
+  const uint32_t dst_pt = num_points + j;
+  points[dst_pt * 4 + 0] = px;
+  points[dst_pt * 4 + 1] = py;
+  points[dst_pt * 4 + 2] = pz;
+  points[dst_pt * 4 + 3] = pi;
+  coors[dst_pt * 3 + 0] = c0;
+  coors[dst_pt * 3 + 1] = c1;
+  coors[dst_pt * 3 + 2] = c2;
+
+  if (j < pad_vox) {
+    const uint32_t dst_vox = num_voxels + j;
+    voxel_coors[dst_vox * 3 + 0] = c0;
+    voxel_coors[dst_vox * 3 + 1] = c1;
+    voxel_coors[dst_vox * 3 + 2] = c2;
+    inverse_map[dst_pt] = static_cast<int64_t>(dst_vox);
+  } else {
+    inverse_map[dst_pt] = u0;
   }
 }
 
@@ -450,6 +500,8 @@ uint32_t PreprocessCuda::generateUniqueCoors(
   const uint32_t num_points, const int64_t * coors, const int64_t * coors_keys,
   int64_t * output_voxel_coors, int64_t * output_inverse_map)
 {
+  singleton_pt_ = -1;
+  singleton_voxel_ = -1;
   if (num_points == 0 || num_points > max_points_) {
     return 0;
   }
@@ -469,16 +521,40 @@ uint32_t PreprocessCuda::generateUniqueCoors(
   storage_bytes = cub_storage_bytes_;
   CHECK_CUDA_ERROR(cub::DeviceScan::InclusiveSum(
     cub_storage_.get(), storage_bytes, labels, labels, num_points, stream_));
+  CHECK_CUDA_ERROR(cudaMemsetAsync(meta_d_.get(), 0xFF, sizeof(int64_t) * 3, stream_));
   mapVoxels_kernel<<<blocks, utils::kernel_1d_size, 0, stream_>>>(
     coors, sorted_keys_.get(), sorted_indices_.get(), labels, num_points, max_voxels_,
-    output_voxel_coors, output_inverse_map);
+    output_voxel_coors, output_inverse_map, meta_d_.get());
   CHECK_CUDA_ERROR(cudaGetLastError());
 
   CHECK_CUDA_ERROR(cudaMemcpyAsync(
-    last_label_h_.get(), labels + num_points - 1, sizeof(int64_t), cudaMemcpyDeviceToHost,
-    stream_));
+    meta_h_.get(), meta_d_.get(), sizeof(int64_t) * 3, cudaMemcpyDeviceToHost, stream_));
   CHECK_CUDA_ERROR(cudaStreamSynchronize(stream_));
-  return static_cast<uint32_t>(*last_label_h_ + 1);
+  singleton_pt_ = meta_h_.get()[1];
+  singleton_voxel_ = meta_h_.get()[2];
+  return static_cast<uint32_t>(meta_h_.get()[0] + 1);
+}
+
+bool PreprocessCuda::padToBucket(
+  uint32_t num_points, uint32_t num_voxels, uint32_t target_points, uint32_t target_voxels,
+  float * points, int64_t * coors, int64_t * voxel_coors, int64_t * inverse_map)
+{
+  if (target_points == num_points && target_voxels == num_voxels) {
+    return true;
+  }
+  if (target_points < num_points || target_voxels < num_voxels ||
+      target_points > max_points_ || target_voxels > max_voxels_ ||
+      (target_points - num_points) < (target_voxels - num_voxels) ||
+      singleton_pt_ < 0 || singleton_voxel_ < 0) {
+    return false;
+  }
+  const uint32_t pad_pts = target_points - num_points;
+  const auto blocks = utils::divup(pad_pts, utils::kernel_1d_size);
+  padToBucket_kernel<<<blocks, utils::kernel_1d_size, 0, stream_>>>(
+    num_points, num_voxels, target_points, target_voxels, singleton_pt_, singleton_voxel_,
+    points, coors, voxel_coors, inverse_map);
+  CHECK_CUDA_ERROR(cudaGetLastError());
+  return true;
 }
 
 }  // namespace lidar_frnet_ros1

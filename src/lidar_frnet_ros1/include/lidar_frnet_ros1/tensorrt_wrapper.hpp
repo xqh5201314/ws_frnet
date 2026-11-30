@@ -13,8 +13,11 @@
 #endif
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace lidar_frnet_ros1
@@ -60,12 +63,24 @@ public:
   bool enqueueV3(cudaStream_t stream);
   const std::string & outputTensorName() const { return output_tensor_name_; }
   nvinfer1::Dims outputShape() const;
+  bool cudaGraphEnabled() const { return graph_enabled_; }
+  std::size_t cachedGraphCount() const;
 
 private:
   struct Logger : public nvinfer1::ILogger
   {
     void log(Severity severity, const char * msg) noexcept override;
   };
+
+  struct BucketGraph
+  {
+    std::unique_ptr<nvinfer1::IExecutionContext> ctx;
+    cudaGraphExec_t exec{nullptr};
+    nvinfer1::Dims output_shape{};
+    bool warmed_up{false};
+  };
+
+  using ShapeKey = std::pair<int64_t, int64_t>;  // (num_points, num_unique_coors)
 
   std::unique_ptr<nvinfer1::IHostMemory> buildEngine(
     const std::vector<ProfileDims> & profile_dims, const std::vector<NetworkIO> & network_io);
@@ -74,18 +89,24 @@ private:
   bool validateEngine(
     const std::vector<ProfileDims> & profile_dims, const std::vector<NetworkIO> & network_io);
   bool saveEngine(const nvinfer1::IHostMemory & plan) const;
-  void resetCudaGraph();
-  bool captureCudaGraph(cudaStream_t stream);
+  bool initContexts();
+  std::unique_ptr<nvinfer1::IExecutionContext> createBoundContext();
+  void resetCudaGraphs();
+  bool captureCudaGraph(BucketGraph & entry, cudaStream_t stream);
 
   TrtCommonConfig config_;
   Logger logger_;
   std::unique_ptr<nvinfer1::IRuntime> runtime_;
   std::unique_ptr<nvinfer1::ICudaEngine> engine_;
+  void * shared_device_mem_{nullptr};
+  std::size_t shared_device_mem_size_{0};
   std::unique_ptr<nvinfer1::IExecutionContext> context_;
   std::string output_tensor_name_;
-  cudaGraphExec_t cuda_graph_{nullptr};
+  std::unordered_map<std::string, void *> tensor_addresses_;
+  std::unordered_map<std::string, nvinfer1::Dims> active_shapes_;
+  ShapeKey active_key_{0, 0};
+  std::map<ShapeKey, BucketGraph> graph_cache_;
   cudaStream_t graph_stream_{nullptr};
-  bool graph_warmed_up_{false};
   bool graph_enabled_;
 };
 

@@ -217,15 +217,39 @@ bool LidarFRNet::preprocess(uint32_t input_num_points, CloudFormat input_format,
     return false;
   }
 
-  if (!network_ptr_->setInputShape("points", {2, {num_points_, 4}}) ||
-    !network_ptr_->setInputShape("coors", {2, {num_points_, 3}}) ||
-    !network_ptr_->setInputShape("voxel_coors", {2, {num_unique_coors, 3}}) ||
-    !network_ptr_->setInputShape("inverse_map", {1, {num_points_}})) {
+  int64_t infer_points = num_points_;
+  int64_t infer_voxels = num_unique_coors;
+  if (network_ptr_->cudaGraphEnabled()) {
+    constexpr int64_t kPointBucketStep = 1024;
+    constexpr int64_t kVoxelBucketStep = 512;
+    auto round_up = [](int64_t value, int64_t step) {
+      return ((value + step - 1) / step) * step;
+    };
+    const int64_t target_voxels = std::min<int64_t>(
+      voxels.max, std::max<int64_t>(voxels.min, round_up(num_unique_coors, kVoxelBucketStep)));
+    const int64_t min_needed_points = std::max<int64_t>(
+      points.min, static_cast<int64_t>(num_points_) + (target_voxels - num_unique_coors));
+    const int64_t target_points = std::min<int64_t>(
+      points.max, round_up(min_needed_points, kPointBucketStep));
+    if (target_points >= min_needed_points &&
+        preprocess_ptr_->padToBucket(
+          num_points_, num_unique_coors, static_cast<uint32_t>(target_points),
+          static_cast<uint32_t>(target_voxels), points_d_.get(), coors_d_.get(),
+          voxel_coors_d_.get(), inverse_map_d_.get())) {
+      infer_points = target_points;
+      infer_voxels = target_voxels;
+    }
+  }
+
+  if (!network_ptr_->setInputShape("points", {2, {infer_points, 4}}) ||
+    !network_ptr_->setInputShape("coors", {2, {infer_points, 3}}) ||
+    !network_ptr_->setInputShape("voxel_coors", {2, {infer_voxels, 3}}) ||
+    !network_ptr_->setInputShape("inverse_map", {1, {infer_points}})) {
     ROS_ERROR_THROTTLE(5.0, "TensorRT rejected the FRNet input shapes.");
     return false;
   }
   const auto output_shape = network_ptr_->outputShape();
-  if (output_shape.nbDims != 2 || output_shape.d[0] != num_points_ ||
+  if (output_shape.nbDims != 2 || output_shape.d[0] != infer_points ||
     output_shape.d[1] != network_params_.num_classes) {
     ROS_ERROR_THROTTLE(5.0, "TensorRT output shape does not match the frame and class count.");
     return false;

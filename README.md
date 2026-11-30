@@ -2,7 +2,7 @@
 
 这是基于 Autoware FRNet 的 ROS1 Noetic 工作区。节点接收 `sensor_msgs/PointCloud2`，在 CUDA 上完成角度投影、补点和网格分组，用 TensorRT 执行 FRNet 推理，再生成逐点语义标签、RGB 可视化和可选的过滤点云。节点使用 ROS1 标准消息，编译时仅需此工作区的包与下文列出的依赖。[Autoware FRNet](https://github.com/autowarefoundation/autoware_universe/tree/main/perception/autoware_lidar_frnet) · [FRNet 论文](https://arxiv.org/abs/2312.04484)
 
-nuScenes 样例使用 17 类模型和完整 CUDA 补点。最新版本 `frnet_fused.onnx` 在原有形状改写与原子归约基础上，进一步完成 15 处 BN 折叠、5 处网格-点融合线性拆解（`FrnetGatherAddReluPool`）、`mlps.0` 网格前移（`FrnetGatherAdd`）以及 5 路零拷贝拼接与残差 Tensor Core GEMM 融合（`FrnetConcatGemmRelu` / `FrnetGemmReluAdd`），并优化了预处理 14 位基数排序与锁页回读。399 帧交替 A/B 实测中推理 P50 从 `frnet_frustum_max.onnx` 的 **17.67 ms 降至 9.69 ms（−45.2%，较原始 `frnet.onnx` 24.92 ms 提速 2.57×）**，41 帧标注 mIoU 为 **66.9463%**（相对前版 −0.0028 个百分点，准确率 91.8643%）；10 万点推理 P50 **30.68 → 15.29 ms（2.01×）**，100 万点推理 P50 **288.54 → 104.30 ms（2.77×）** 且激活显存从 **4.02 GiB 降至 2.52 GiB**。[模型优化设计与验证](docs/frnet_model_optimization.md) · [压测与 Nsight 分析](docs/frnet_nsight_report.md)
+nuScenes 样例使用 17 类模型和完整 CUDA 补点。最新版本 `frnet_fused.onnx` 在原有形状改写与原子归约基础上，进一步完成 15 处 BN 折叠、5 处网格-点融合线性拆解（`FrnetGatherAddReluPool`）、`mlps.0` 网格前移（`FrnetGatherAdd`）以及 5 路零拷贝拼接与残差 Tensor Core GEMM 融合（`FrnetConcatGemmRelu` / `FrnetGemmReluAdd`），并优化了预处理 14 位基数排序与锁页回读；同时新增**无损 Shape Bucketing + 共享显存多桶 CUDA Graph 缓存**（`use_cuda_graph:=true`，399 帧仅 5 个桶、97.5% 命中率、精度零损失，总耗时再降 3.3%）以及**42 层敏感保护显式 INT8 PTQ 工具链**（`trt_precision:=int8`，叠加多桶 CUDA Graph 后推理/总耗时再降 **7.8% / 8.3%**，41 帧 mIoU 仅 −0.10 pp，引擎体积缩小 21.5%）。399 帧交替 A/B 实测中 FP16 推理 P50 从 `frnet_frustum_max.onnx` 的 **17.67 ms 降至 9.69 ms（−45.2%，较原始 `frnet.onnx` 24.92 ms 提速 2.57×）**，41 帧标注 mIoU 为 **66.9463%**（相对前版 −0.0028 个百分点，准确率 91.8643%）；10 万点推理 P50 **30.68 → 15.29 ms（2.01×）**，100 万点推理 P50 **288.54 → 104.30 ms（2.77×）** 且激活显存从 **4.02 GiB 降至 2.52 GiB**。[模型优化设计与验证](docs/frnet_model_optimization.md) · [压测与 Nsight 分析](docs/frnet_nsight_report.md)
 
 ## 项目构成
 
@@ -90,7 +90,8 @@ roslaunch lidar_frnet_ros1 lidar_frnet.launch \
 | `input_pointcloud` | 雷达 `PointCloud2` 输入话题 |
 | `use_voxel_grid` | 默认启用 5 cm 体素滤波，复现实验使用 `false` |
 | `interpolation_stride` | `1` 完整补点，`2` 及以上按步长筛选补点列，`0` 关闭补点 |
-| `use_cuda_graph` | 默认关闭。连续帧输入形状、显存绑定和 CUDA stream 一致时可以捕获并复用推理图 |
+| `trt_precision` | TensorRT 精度：`fp16`（默认）、`int8`（显式 Q/DQ INT8+FP16 混合精度，缓存为 `.int8.engine`）或 `fp32` |
+| `use_cuda_graph` | 默认关闭。开启后自动启用无损 Shape Bucketing（1024/512 步长）与共享显存多桶 CUDA Graph 缓存，适配动态点云流 |
 | `rviz`、`rviz_fixed_frame` | 控制 RViz 是否启动及其固定坐标系，终端运行可传 `rviz:=false` |
 | `build_only` | 预建或验证 TensorRT 引擎后退出，可先用 `build_only:=true` 准备缓存 |
 
@@ -100,6 +101,9 @@ roslaunch lidar_frnet_ros1 lidar_frnet.launch \
 sample="$PWD/samples/nuscenes_scene_0916"
 python3 src/lidar_frnet_ros1/scripts/optimize_frnet_onnx.py \
   "$sample/frnet.onnx" "$sample/frnet_fused.onnx"
+# 可选：基于 40 帧标定表导出 42 层敏感保护显式 INT8 ONNX（启动时传 trt_precision:=int8 use_cuda_graph:=true）
+python3 src/lidar_frnet_ros1/scripts/quantize_frnet_onnx.py \
+  "$sample/frnet_fused.onnx" "$sample/calib_scales.json" "$sample/frnet_fused_int8_sens.onnx"
 ```
 
 ## 输出话题与验证

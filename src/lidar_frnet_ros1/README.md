@@ -70,5 +70,9 @@ and fuses grid-to-point gather/add/ReLU/max-pooling (`FrnetGatherAddReluPool`), 
 residual Tensor Core GEMM (`FrnetGemmReluAdd`), and warp-level frustum atomic max pooling
 (`FrnetFrustumAtomicMax`, backward compatible with earlier `frnet_frustum_max.onnx`). All custom
 plugins are registered in `liblidar_frnet_ros1_cuda_lib.so`. Launch with `use_cuda_graph:=true` to
-enable CUDA Graph for consecutive frames with the same input shapes and buffer addresses.
+enable lossless shape bucketing (`1024` points / `512` voxels) with a shared-memory multi-bucket
+CUDA Graph cache (up to 32 buckets, zero extra activation VRAM) for dynamic lidar streams.
+For sensitivity-protected explicit Q/DQ INT8 quantization (`trt_precision:=int8`), use
+`scripts/quantize_frnet_onnx.py` with a calibration scale table (such as
+`samples/nuscenes_scene_0916/calib_scales.json`).
 [nuScenes sample](../../samples/nuscenes_scene_0916/README.md#完整补点和-cuda-graph)

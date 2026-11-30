@@ -123,6 +123,70 @@ TEST(PreprocessCuda, BoundsInterpolationAndVoxelWrites)
   EXPECT_EQ(inverse_map, (std::array<int64_t, 3>{1, 0, 1}));
 }
 
+TEST(PreprocessCuda, PadsBucketLosslessly)
+{
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+    GTEST_SKIP() << "A CUDA device is required.";
+  }
+  auto stream = cuda_utils::make_stream();
+  const auto params = utils::NetworkParams({"object"}, {1, 8, 8}, {1, 5, 5}, 45, -45, 8, 1, 8, 1);
+  PreprocessCuda preprocess(params, stream.get());
+
+  // 3 points -> 2 unique voxels: voxel 0 (coor 0,0,1) is a singleton at point 1;
+  // voxel 1 (coor 0,0,3) has 2 points (0 and 2).
+  const std::array<float, 12> init_points{
+    1.0f, 2.0f, 3.0f, 0.1f,
+    4.0f, 5.0f, 6.0f, 0.2f,
+    7.0f, 8.0f, 9.0f, 0.3f};
+  const std::array<int64_t, 9> init_coors{0, 0, 3, 0, 0, 1, 0, 0, 3};
+  const std::array<int64_t, 3> init_keys{3, 1, 3};
+
+  const auto points_d = cuda_utils::make_unique<float>(8 * 4);
+  const auto coors_d = cuda_utils::make_unique<int64_t>(8 * 3);
+  const auto keys_d = cuda_utils::make_unique<int64_t>(8);
+  const auto voxels_d = cuda_utils::make_unique<int64_t>(5 * 3);
+  const auto inverse_d = cuda_utils::make_unique<int64_t>(8);
+
+  CHECK_CUDA_ERROR(cudaMemcpy(points_d.get(), init_points.data(), sizeof(init_points), cudaMemcpyHostToDevice));
+  CHECK_CUDA_ERROR(cudaMemcpy(coors_d.get(), init_coors.data(), sizeof(init_coors), cudaMemcpyHostToDevice));
+  CHECK_CUDA_ERROR(cudaMemcpy(keys_d.get(), init_keys.data(), sizeof(init_keys), cudaMemcpyHostToDevice));
+
+  ASSERT_EQ(preprocess.generateUniqueCoors(3, coors_d.get(), keys_d.get(), voxels_d.get(), inverse_d.get()), 2u);
+  // Reject invalid bucket where pad_points < pad_voxels
+  EXPECT_FALSE(preprocess.padToBucket(3, 2, 4, 5, points_d.get(), coors_d.get(), voxels_d.get(), inverse_d.get()));
+  // Pad 3 -> 8 points and 2 -> 5 voxels
+  ASSERT_TRUE(preprocess.padToBucket(3, 2, 8, 5, points_d.get(), coors_d.get(), voxels_d.get(), inverse_d.get()));
+  CHECK_CUDA_ERROR(cudaStreamSynchronize(stream.get()));
+
+  std::array<float, 32> out_points{};
+  std::array<int64_t, 24> out_coors{};
+  std::array<int64_t, 15> out_voxels{};
+  std::array<int64_t, 8> out_inverse{};
+  CHECK_CUDA_ERROR(cudaMemcpy(out_points.data(), points_d.get(), sizeof(out_points), cudaMemcpyDeviceToHost));
+  CHECK_CUDA_ERROR(cudaMemcpy(out_coors.data(), coors_d.get(), sizeof(out_coors), cudaMemcpyDeviceToHost));
+  CHECK_CUDA_ERROR(cudaMemcpy(out_voxels.data(), voxels_d.get(), sizeof(out_voxels), cudaMemcpyDeviceToHost));
+  CHECK_CUDA_ERROR(cudaMemcpy(out_inverse.data(), inverse_d.get(), sizeof(out_inverse), cudaMemcpyDeviceToHost));
+
+  // Existing points and voxels untouched; padded points duplicate singleton point 1 (4,5,6,0.2) & coor (0,0,1)
+  for (size_t i = 3; i < 8; ++i) {
+    EXPECT_FLOAT_EQ(out_points[i * 4 + 0], 4.0f);
+    EXPECT_FLOAT_EQ(out_points[i * 4 + 1], 5.0f);
+    EXPECT_FLOAT_EQ(out_points[i * 4 + 2], 6.0f);
+    EXPECT_FLOAT_EQ(out_points[i * 4 + 3], 0.2f);
+    EXPECT_EQ(out_coors[i * 3 + 0], 0);
+    EXPECT_EQ(out_coors[i * 3 + 1], 0);
+    EXPECT_EQ(out_coors[i * 3 + 2], 1);
+  }
+  for (size_t u = 2; u < 5; ++u) {
+    EXPECT_EQ(out_voxels[u * 3 + 0], 0);
+    EXPECT_EQ(out_voxels[u * 3 + 1], 0);
+    EXPECT_EQ(out_voxels[u * 3 + 2], 1);
+  }
+  // Padded points 3,4,5 map 1-to-1 to padded voxels 2,3,4; points 6,7 map to singleton voxel 0.
+  EXPECT_EQ(out_inverse, (std::array<int64_t, 8>{1, 0, 1, 2, 3, 4, 0, 0}));
+}
+
 TEST(PreprocessCuda, SamplesInterpolationWithoutDroppingInputPoints)
 {
   int devices = 0;
