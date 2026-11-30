@@ -2,7 +2,7 @@
 
 这是基于 Autoware FRNet 的 ROS1 Noetic 工作区。节点接收 `sensor_msgs/PointCloud2`，在 CUDA 上完成角度投影、补点和网格分组，用 TensorRT 执行 FRNet 推理，再生成逐点语义标签、RGB 可视化和可选的过滤点云。节点使用 ROS1 标准消息，编译时仅需此工作区的包与下文列出的依赖。[Autoware FRNet](https://github.com/autowarefoundation/autoware_universe/tree/main/perception/autoware_lidar_frnet) · [FRNet 论文](https://arxiv.org/abs/2312.04484)
 
-nuScenes 样例使用 17 类模型和完整 CUDA 补点。算子版将六处按网格取最大值的操作改为 CUDA 原子归约，399 帧同输入离线对照中推理 P50 从 24.92 ms 降到 18.89 ms，41 帧标注的 mIoU 下降 0.0132 个百分点。[模型优化设计与验证](docs/frnet_model_optimization.md)
+nuScenes 样例使用 17 类模型和完整 CUDA 补点。最新版本 `frnet_fused.onnx` 在原有形状改写与原子归约基础上，进一步完成 15 处 BN 折叠、5 处网格-点融合线性拆解（`FrnetGatherAddReluPool`）、`mlps.0` 网格前移（`FrnetGatherAdd`）以及 5 路零拷贝拼接与残差 Tensor Core GEMM 融合（`FrnetConcatGemmRelu` / `FrnetGemmReluAdd`），并优化了预处理 14 位基数排序与锁页回读。399 帧交替 A/B 实测中推理 P50 从 `frnet_frustum_max.onnx` 的 **17.67 ms 降至 9.69 ms（−45.2%，较原始 `frnet.onnx` 24.92 ms 提速 2.57×）**，41 帧标注 mIoU 为 **66.9463%**（相对前版 −0.0028 个百分点，准确率 91.8643%）；10 万点推理 P50 **30.68 → 15.29 ms（2.01×）**，100 万点推理 P50 **288.54 → 104.30 ms（2.77×）** 且激活显存从 **4.02 GiB 降至 2.52 GiB**。[模型优化设计与验证](docs/frnet_model_optimization.md) · [压测与 Nsight 分析](docs/frnet_nsight_report.md)
 
 ## 项目构成
 
@@ -48,7 +48,7 @@ source devel/setup.bash
 source devel/setup.bash
 sample="$PWD/samples/nuscenes_scene_0916"
 roslaunch lidar_frnet_ros1 lidar_frnet.launch \
-  onnx_path:="$sample/frnet_frustum_max.onnx" \
+  onnx_path:="$sample/frnet_fused.onnx" \
   config_file:="$sample/frnet_nuscenes.yaml" \
   input_pointcloud:=/nuscenes/lidar_top \
   use_voxel_grid:=false
@@ -99,7 +99,7 @@ roslaunch lidar_frnet_ros1 lidar_frnet.launch \
 ```bash
 sample="$PWD/samples/nuscenes_scene_0916"
 python3 src/lidar_frnet_ros1/scripts/optimize_frnet_onnx.py \
-  "$sample/frnet.onnx" "$sample/frnet_frustum_max.onnx"
+  "$sample/frnet.onnx" "$sample/frnet_fused.onnx"
 ```
 
 ## 输出话题与验证

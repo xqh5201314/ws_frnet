@@ -116,6 +116,7 @@ private:
   CudaUniquePtr<OutputVisualizationPointType> viz_data_d_{nullptr};
   CudaUniquePtr<std::uint8_t> cloud_filtered_d_{nullptr};
   CudaUniquePtr<uint32_t> num_points_filtered_d_{nullptr};
+  cuda_utils::CudaHostUniquePtr<uint32_t> scalar_readback_h_{nullptr};  // [raw, total, filtered]
 };
 
 }  // namespace lidar_frnet_ros1

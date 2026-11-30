@@ -114,11 +114,13 @@ private:
   const uint32_t max_points_;
   const uint32_t max_voxels_;
   const uint32_t interpolation_stride_;
+  int sort_end_bit_{64};
   cudaStream_t stream_;
   cuda_utils::CudaUniquePtr<int64_t> sorted_keys_;
   cuda_utils::CudaUniquePtr<int64_t> sorted_indices_;
   cuda_utils::CudaUniquePtr<int64_t> labels_;
   cuda_utils::CudaUniquePtr<uint8_t> cub_storage_;
+  cuda_utils::CudaHostUniquePtr<int64_t> last_label_h_;
   size_t cub_storage_bytes_{0};
 };
 

@@ -184,14 +184,20 @@ bool LidarFRNet::preprocess(uint32_t input_num_points, CloudFormat input_format,
     copy_compact ? cloud_compact_d_.get() : nullptr));
   if (copy_compact) {
     CHECK_CUDA_ERROR(cudaMemcpyAsync(
-      &num_points_raw_, num_points_d_.get(), sizeof(num_points_raw_), cudaMemcpyDeviceToHost, stream));
+      scalar_readback_h_.get(), num_points_d_.get(), sizeof(uint32_t), cudaMemcpyDeviceToHost,
+      stream));
   }
   CHECK_CUDA_ERROR(preprocess_ptr_->interpolatePoints_launch(
     proj_idxs_d_.get(), proj_2d_d_.get(), num_points_d_.get(), points_d_.get(), coors_d_.get(),
     coors_keys_d_.get()));
   CHECK_CUDA_ERROR(cudaMemcpyAsync(
-    &num_points_, num_points_d_.get(), sizeof(num_points_), cudaMemcpyDeviceToHost, stream));
+    scalar_readback_h_.get() + 1, num_points_d_.get(), sizeof(uint32_t), cudaMemcpyDeviceToHost,
+    stream));
   CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+  if (copy_compact) {
+    num_points_raw_ = scalar_readback_h_.get()[0];
+  }
+  num_points_ = scalar_readback_h_.get()[1];
 
   const auto & points = network_params_.num_points_profile;
   if (num_points_ < points.min || num_points_ > points.max) {
@@ -266,11 +272,11 @@ bool LidarFRNet::postprocess(
       cudaMemcpyDeviceToHost, stream));
   }
   if (active_comm.filtered) {
-    uint32_t num_points_filtered = 0;
     CHECK_CUDA_ERROR(cudaMemcpyAsync(
-      &num_points_filtered, num_points_filtered_d_.get(), sizeof(num_points_filtered),
+      scalar_readback_h_.get() + 2, num_points_filtered_d_.get(), sizeof(uint32_t),
       cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+    const uint32_t num_points_filtered = scalar_readback_h_.get()[2];
     if (num_points_filtered > num_points_) {
       ROS_ERROR_THROTTLE(5.0, "Filtered output exceeds the number of processed points.");
       return false;
@@ -307,6 +313,7 @@ void LidarFRNet::initTensors()
     cuda_utils::make_unique<OutputVisualizationPointType>(network_params_.num_points_profile.max);
   cloud_filtered_d_ = cuda_utils::make_unique<std::uint8_t>(max_input_buffer_size);
   num_points_filtered_d_ = cuda_utils::make_unique<uint32_t>(1);
+  scalar_readback_h_ = cuda_utils::make_host_unique<uint32_t>(3);
 
   points_d_ = cuda_utils::make_unique<float>(network_params_.num_points_profile.max * 4);
   coors_d_ = cuda_utils::make_unique<int64_t>(network_params_.num_points_profile.max * 3);

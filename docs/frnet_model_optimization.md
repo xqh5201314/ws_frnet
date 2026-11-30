@@ -1,8 +1,8 @@
 # FRNet 模型优化设计与验证记录
 
-更新于 2026 年 11 月 23 日。适用于 `lidar_frnet_ros1` 中的 17 类 FRNet 模型和 nuScenes `scene-0916` 回放配置。
+更新于 2026 年 11 月 30 日。适用于 `lidar_frnet_ros1` 中的 17 类 FRNet 模型和 nuScenes `scene-0916` 回放配置。
 
-当前样例使用完整 CUDA 补点，启用 ONNX 形状改写和六处 CUDA 最大值归约。与原 FP16 引擎相比，同输入离线推理 P50 降低 **24.2%**，样例 mIoU 下降 **0.0132 个百分点**。节点重启后的 ROS 实跑总耗时 P50 降低 **17.9%**。CUDA Graph 已接入，样例默认使用普通提交。[样例启动配置](../samples/nuscenes_scene_0916/README.md) · [原始实验记录](../bug_log/nuscenes_scene_0916/BUG_ANALYSIS_nuscenes_scene_0916.md)
+当前样例使用完整 CUDA 补点，最新版 `frnet_fused.onnx` 在原有形状改写和按格最大值归约的基础上，针对 [Nsight 性能分析报告](frnet_nsight_report.md) 暴露的核心瓶颈完成了全链路算子融合（15 处 BN 折叠、5 处网格-点融合线性拆解、零拷贝 5 路 Tensor Core GEMM、残差 Tensor Core GEMM 及预处理 14 位基数排序）。399 帧交替 A/B 实测中推理 P50 从 `frnet_frustum_max.onnx` 的 **17.67 ms 降至 9.69 ms（−45.2%，较原始 `frnet.onnx` 提速 2.57×）**，41 帧标注 mIoU 为 **66.9463%**（较前版 −0.0028 个百分点，准确率 91.8643%）；10 万点推理 P50 降至 **15.29 ms（2.01×）**，100 万点推理 P50 降至 **104.30 ms（2.77×）**，激活显存从 **4.02 GiB 降至 2.52 GiB**。[样例启动配置](../samples/nuscenes_scene_0916/README.md) · [原始实验记录](../bug_log/nuscenes_scene_0916/BUG_ANALYSIS_nuscenes_scene_0916.md)
 
 ## 测试基线
 
@@ -92,9 +92,41 @@ FRNet 在点与视锥特征之间反复融合，先从视锥取回上下文给�
 
 同为完整补点时，推理 P50 降低 **19.1%**，推理 P95 降低 **17.9%**，总处理 P95 降低 **16.9%**，预处理 P95 增加 **0.224 ms**。相较重启前的步长 3，分割点数增加约 31%，后处理 P50 增加 0.20 ms，总处理 P50 降低 **3.9%**。首帧总处理耗时为 70.928 ms，后续三轮在同一帧为 19.979–20.676 ms，三个完整轮次共 1,197 帧均成功处理。[实跑时间窗与首帧证据](../bug_log/nuscenes_scene_0916/BUG_ANALYSIS_nuscenes_scene_0916.md#算子版重启后的实跑对照)
 
+### 7 基于 Nsight 报告的深度算子融合与 Tensor Core GEMM（2026-11-30）
+
+结合 [Nsight 压测分析](frnet_nsight_report.md) 的 kernel 归因，`frnet_frustum_max` 在 52.5k / 100k / 1M 点下的主要耗时集中在：未折叠的 `MatMul + BN + ReLU (+ Add)`（12.8% / 19.1% / 25.5%）、5 处网格到点 `Gather + Concat + MatMul`（19.6% / 23.1% / 28.6%）、5 处主干池化回退到 FP32 引发的 `Reformatting CopyNode`（16.7% / 17.4% / 15.3%）以及 `Concat_54` (`[N, 640]`) 大张量物化（8.1% / 9.2% / 10.6%，1M 下占 1.19 GiB 显存）。
+
+本轮在保持数学等价和 `FrnetFrustumAtomicMax` v1 向下兼容的前提下，实施了以下优化（[CUDA 插件实现](../src/lidar_frnet_ros1/lib/frustum_plugins.cu) · [ONNX 转换脚本](../src/lidar_frnet_ros1/scripts/optimize_frnet_onnx.py) · [预处理实现](../src/lidar_frnet_ros1/lib/preprocess/preprocess_kernel.cu)）：
+
+1. **全图 15 处 `BatchNormalization` 折叠**：将 `pre_norm` 及全部 14 处点级 `MatMul + BN` 在 float64 中精确折叠进线性权重与偏置。
+2. **5 处网格-点融合线性拆解 + `FrnetGatherAddReluPool` 插件**：利用 $\text{Concat}(\text{Gather}(G), P)W + b = \text{Gather}(G W_G + b) + P W_P$，网格支路在极小 2D 网格上以 `Conv1x1` 完成，点支路 `MatMul` 通道减半；随后由单 kernel `uint4`（128-bit）向量化融合 `coors/stride` 索引、Gather、加和、ReLU 与 FP16 零初始化/零值跳过按格最大值归约，彻底消除 5 处 `Gather+Concat`、5 处 `BN+ReLU` 及 5 处 FP16→FP32 Reformat。
+3. **`mlps.0` 前移至 2D 网格 + `FrnetGatherAdd` 插件**：将 `mlps.0` 从 `N` 点移至 `32 × 480`（15,360 像素）网格执行 `Conv1x1 + ReLU`，再与 `point_fuse_layer2` 做 128-bit 向量化 Gather-Add。
+4. **零拷贝 5 路与残差 Tensor Core GEMM 插件（`FrnetConcatGemmRelu` / `FrnetGemmReluAdd`）**：基于 SM80+ `mma.sync.aligned.m16n8k16`、`ldmatrix`、3 级 `cp.async` 流水线及 128-bit 共享内存写回，直接读取 `P0..P4` 计算 `point_fuse_layer1`（零 `[N, 640]` 拼接缓冲），并将 `mlps.1..3` 的 `BN + ReLU + SkipAdd` 融进 GEMM epilogue（保留 `< sm_80` 与 FP32 fallback）。
+5. **升级 `FrnetFrustumAtomicMax` 与预处理/构建配置**：改为 warp-per-point + `__shfl_sync` 消除 64 位整除与冗余 `atomicCAS(0,0)`；`cub::DeviceRadixSort::SortPairs` 位宽由 64 位收敛至实际网格键位宽（`480 × 32` 为 14 位，2 轮 pass）；标量 D2H 回读改用 `cudaMallocHost` 锁页内存；TensorRT 构建启用 `builderOptimizationLevel = 4`。
+
+**399 帧完整补点交替 A/B 实测（`LidarFRNet::process()`）与 41 帧标注精度：**
+
+| 指标 | `frnet_frustum_max` | **`frnet_fused`** | 变化 |
+| --- | ---: | ---: | ---: |
+| 预处理 P50 / P95 | 0.302 / 1.062 ms | **0.316 / 1.053 ms** | 较旧版 0.43 ms 降 ~27% |
+| 推理 P50 / P95 | 17.669 / 19.813 ms | **9.685 / 10.907 ms** | **−45.2% / −45.0%（1.82×）** |
+| 推理最大 | 22.303 ms | **12.489 ms** | **−44.0%** |
+| 总耗时 P50 / P95 | 18.921 / 21.201 ms | **11.097 / 12.678 ms** | **−41.4% / −40.2%（1.71×）** |
+| 41 帧标注 mIoU（12 类） | 66.9491% | **66.9463%** | −0.0028 个百分点 |
+| 标注点准确率（1,074,426 点） | 91.8636% | **91.8643%** | +0.0007 个百分点 |
+
+**10 万点与 100 万点压力测试（`stress` 工具，30 帧稳态 P50 / P95）：**
+
+| 负载 | 原引擎推理 P50 / P95 | **优化后推理 P50 / P95** | 优化后总耗时 P50 / P95 | 推理提速 | 激活显存 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10 万点（交付 profile） | 30.68 / 32.95 ms | **15.29 / 17.46 ms** | **17.12 / 20.47 ms** | **2.01×** | 321 MiB |
+| 100 万点（扩容 profile） | 288.54 / 318.25 ms | **104.30 / 106.12 ms** | **112.66 / 114.57 ms** | **2.77×** | **2.52 GiB（原 4.02 GiB，−1.50 GiB）** |
+
+单帧同输入（52,560 点）与原引擎类别一致率为 **99.9182%**，logit 中位绝对误差 `0.027`，零 NaN/Inf；`compute-sanitizer --tool memcheck` 报告 **0 errors**；`trtexec --useCudaGraph` 通过捕获与回放（Enqueue P50 = `0.019 ms`，88.41 QPS）；包内回归测试全部通过。
+
 ## 产物和复现
 
-样例目录已部署优化 ONNX 和验证用 FP16 引擎。验证引擎 SHA-256 为 `c5fd6a5ca1579b2ed4fb1c311de0ddd1c1858e4210d64f470d93a685b32249db`。包的 5 项回归测试通过。若重新导出同结构的 17 类模型，可用安装了 `onnx` 的 Python 运行转换脚本，TensorRT 节点会为新模型构建缓存。[优化 ONNX](../samples/nuscenes_scene_0916/frnet_frustum_max.onnx) · [FP16 引擎](../samples/nuscenes_scene_0916/frnet_frustum_max.onnx.fp16.engine) · [回归测试](../src/lidar_frnet_ros1/test/frnet_regression_test.cpp)
+样例目录已部署最新融合版 [frnet_fused.onnx](../samples/nuscenes_scene_0916/frnet_fused.onnx) 及其 FP16 引擎 [frnet_fused.onnx.fp16.engine](../samples/nuscenes_scene_0916/frnet_fused.onnx.fp16.engine)（同时保留 `frnet.onnx` 与 `frnet_frustum_max.onnx` 供对照）。包的回归测试全部通过。若重新导出同结构的 17 类模型，可在安装了 `onnx` 和 `numpy` 的 Python 环境中运行转换脚本，TensorRT 节点会为新模型自动构建缓存。[回归测试](../src/lidar_frnet_ros1/test/frnet_regression_test.cpp)
 
 ```bash
 cd /home/xqh/perception/ws_frnet
@@ -103,7 +135,7 @@ source devel/setup.bash
 
 sample="$PWD/samples/nuscenes_scene_0916"
 roslaunch lidar_frnet_ros1 lidar_frnet.launch \
-  onnx_path:="$sample/frnet_frustum_max.onnx" \
+  onnx_path:="$sample/frnet_fused.onnx" \
   config_file:="$sample/frnet_nuscenes.yaml" \
   input_pointcloud:=/nuscenes/lidar_top \
   use_voxel_grid:=false interpolation_stride:=1 use_cuda_graph:=false

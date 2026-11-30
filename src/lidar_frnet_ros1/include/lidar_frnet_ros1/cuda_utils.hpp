@@ -47,6 +47,30 @@ CudaUniquePtr<T> make_unique(std::size_t count)
   return CudaUniquePtr<T>(ptr);
 }
 
+template <typename T>
+struct CudaHostDeleter
+{
+  void operator()(T * ptr) const
+  {
+    if (ptr != nullptr) {
+      cudaFreeHost(ptr);
+    }
+  }
+};
+
+template <typename T>
+using CudaHostUniquePtr = std::unique_ptr<T, CudaHostDeleter<T>>;
+
+template <typename T>
+CudaHostUniquePtr<T> make_host_unique(std::size_t count)
+{
+  T * ptr = nullptr;
+  check_cuda_error(
+    cudaMallocHost(reinterpret_cast<void **>(&ptr), sizeof(T) * count), "cudaMallocHost", __FILE__,
+    __LINE__);
+  return CudaHostUniquePtr<T>(ptr);
+}
+
 struct CudaStreamDeleter
 {
   void operator()(cudaStream_t stream) const { cudaStreamDestroy(stream); }

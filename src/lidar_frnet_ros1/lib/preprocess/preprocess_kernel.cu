@@ -21,8 +21,6 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <thrust/execution_policy.h>
-#include <thrust/sequence.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -31,22 +29,34 @@ namespace lidar_frnet_ros1
 {
 constexpr float PI_F = 3.14159265358979323846f;
 
+static int computeKeyBitWidth(int64_t key_range)
+{
+  int bits = 1;
+  while (bits < 63 && (int64_t{1} << bits) < key_range) {
+    ++bits;
+  }
+  return bits;
+}
+
 PreprocessCuda::PreprocessCuda(const utils::NetworkParams & params, cudaStream_t stream)
 : projection_{params.fov, params.interpolation, params.frustum, params.crop_box_enabled,
     params.crop_box_bounds},
   max_points_(params.num_points_profile.max),
   max_voxels_(params.num_unique_coors_profile.max),
   interpolation_stride_(static_cast<uint32_t>(params.interpolation_stride)),
+  sort_end_bit_(computeKeyBitWidth(
+    static_cast<int64_t>(params.frustum.w) * static_cast<int64_t>(params.frustum.h))),
   stream_(stream),
   sorted_keys_(cuda_utils::make_unique<int64_t>(max_points_)),
   sorted_indices_(cuda_utils::make_unique<int64_t>(max_points_)),
-  labels_(cuda_utils::make_unique<int64_t>(max_points_))
+  labels_(cuda_utils::make_unique<int64_t>(max_points_)),
+  last_label_h_(cuda_utils::make_host_unique<int64_t>(1))
 {
   size_t sort_bytes = 0;
   size_t scan_bytes = 0;
   CHECK_CUDA_ERROR(cub::DeviceRadixSort::SortPairs(
     nullptr, sort_bytes, static_cast<const int64_t *>(nullptr), sorted_keys_.get(), labels_.get(),
-    sorted_indices_.get(), max_points_, 0, sizeof(int64_t) * 8, stream_));
+    sorted_indices_.get(), max_points_, 0, sort_end_bit_, stream_));
   CHECK_CUDA_ERROR(cub::DeviceScan::InclusiveSum(
     nullptr, scan_bytes, labels_.get(), labels_.get(), max_points_, stream_));
   cub_storage_bytes_ = std::max(sort_bytes, scan_bytes);
@@ -402,6 +412,14 @@ cudaError_t PreprocessCuda::interpolatePoints_launch(
   return cudaGetLastError();
 }
 
+__global__ void iota_kernel(int64_t * out, uint32_t num_points)
+{
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < num_points) {
+    out[i] = static_cast<int64_t>(i);
+  }
+}
+
 __global__ void markNewVoxels_kernel(const int64_t * keys, uint32_t num_points, int64_t * labels)
 {
   const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -437,13 +455,14 @@ uint32_t PreprocessCuda::generateUniqueCoors(
   }
 
   auto * labels = labels_.get();
-  thrust::sequence(thrust::cuda::par.on(stream_), labels, labels + num_points);
+  const auto blocks = utils::divup(num_points, utils::kernel_1d_size);
+  iota_kernel<<<blocks, utils::kernel_1d_size, 0, stream_>>>(labels, num_points);
+  CHECK_CUDA_ERROR(cudaGetLastError());
   size_t storage_bytes = cub_storage_bytes_;
   CHECK_CUDA_ERROR(cub::DeviceRadixSort::SortPairs(
     cub_storage_.get(), storage_bytes, coors_keys, sorted_keys_.get(), labels,
-    sorted_indices_.get(), num_points, 0, sizeof(int64_t) * 8, stream_));
+    sorted_indices_.get(), num_points, 0, sort_end_bit_, stream_));
 
-  const auto blocks = utils::divup(num_points, utils::kernel_1d_size);
   markNewVoxels_kernel<<<blocks, utils::kernel_1d_size, 0, stream_>>>(
     sorted_keys_.get(), num_points, labels);
   CHECK_CUDA_ERROR(cudaGetLastError());
@@ -455,11 +474,11 @@ uint32_t PreprocessCuda::generateUniqueCoors(
     output_voxel_coors, output_inverse_map);
   CHECK_CUDA_ERROR(cudaGetLastError());
 
-  int64_t last_label = 0;
   CHECK_CUDA_ERROR(cudaMemcpyAsync(
-    &last_label, labels + num_points - 1, sizeof(last_label), cudaMemcpyDeviceToHost, stream_));
+    last_label_h_.get(), labels + num_points - 1, sizeof(int64_t), cudaMemcpyDeviceToHost,
+    stream_));
   CHECK_CUDA_ERROR(cudaStreamSynchronize(stream_));
-  return static_cast<uint32_t>(last_label + 1);
+  return static_cast<uint32_t>(*last_label_h_ + 1);
 }
 
 }  // namespace lidar_frnet_ros1

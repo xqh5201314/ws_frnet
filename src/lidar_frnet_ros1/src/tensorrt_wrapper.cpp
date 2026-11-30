@@ -186,6 +186,7 @@ std::unique_ptr<nvinfer1::IHostMemory> TrtCommon::buildEngine(
   }
 
   config->setMemoryPoolLimit(nvinfer1::MemoryPoolType::kWORKSPACE, config_.workspace_size);
+  config->setBuilderOptimizationLevel(4);
   if (config_.precision == "fp16" || config_.precision == "FP16") {
     config->setFlag(nvinfer1::BuilderFlag::kFP16);
   }

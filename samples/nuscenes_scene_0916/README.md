@@ -7,7 +7,7 @@
 | `/nuscenes/lidar_top` | 399 | `LIDAR_TOP` 坐标系下的 XYZI 点云，使用原始强度数值 |
 | `/nuscenes/lidarseg/ground_truth` | 41 | 同坐标系下的 `class_id` 和 `rgb` |
 
-`frnet.onnx` 指向工作区已有的 17 类 ONNX。`frnet_frustum_max.onnx` 使用相同权重和四路输入，在 TensorRT 中执行 CUDA 按格最大值归约。`frnet_nuscenes.yaml` 使用旧版 Autoware FRNet 的类别顺序和投影参数。逐点标注映射到同一类别顺序，预测和标注使用相同配色。[nuScenes 类别映射](https://github.com/nutonomy/nuscenes-devkit/blob/master/python-sdk/nuscenes/eval/lidarseg/README.md)
+`frnet.onnx` 指向工作区已有的 17 类原始 ONNX。`frnet_frustum_max.onnx` 为第一阶段按格原子最大值归约版。`frnet_fused.onnx` 使用相同权重和四路输入，在此基础上进一步融合了 BN 折叠、网格-点线性拆解（`FrnetGatherAddReluPool`）、`mlps.0` 网格前移（`FrnetGatherAdd`）和零拷贝/残差 Tensor Core GEMM（`FrnetConcatGemmRelu` / `FrnetGemmReluAdd`），399 帧推理 P50 降至 9.69 ms。`frnet_nuscenes.yaml` 使用旧版 Autoware FRNet 的类别顺序和投影参数。逐点标注映射到同一类别顺序，预测和标注使用相同配色。[nuScenes 类别映射](https://github.com/nutonomy/nuscenes-devkit/blob/master/python-sdk/nuscenes/eval/lidarseg/README.md)
 
 ## 启动节点
 
@@ -18,7 +18,7 @@ source devel/setup.bash
 
 sample="$PWD/samples/nuscenes_scene_0916"
 roslaunch lidar_frnet_ros1 lidar_frnet.launch \
-  onnx_path:="$sample/frnet_frustum_max.onnx" \
+  onnx_path:="$sample/frnet_fused.onnx" \
   config_file:="$sample/frnet_nuscenes.yaml" \
   input_pointcloud:=/nuscenes/lidar_top \
   use_voxel_grid:=false
@@ -50,7 +50,7 @@ rosbag play --loop --rate 0.5 samples/nuscenes_scene_0916/nuscenes_scene_0916.ba
 
 ```bash
 python3 src/lidar_frnet_ros1/scripts/optimize_frnet_onnx.py \
-  "$sample/frnet.onnx" "$sample/frnet_frustum_max.onnx"
+  "$sample/frnet.onnx" "$sample/frnet_fused.onnx"
 ```
 
 ## 逐点验证

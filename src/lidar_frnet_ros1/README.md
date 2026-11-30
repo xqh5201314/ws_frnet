@@ -63,7 +63,12 @@ palette. The OT128 and QT128 YAML files describe 27-class Autoware models. The n
 model's tensor shapes and converts legacy logits to probabilities before threshold filtering.
 
 The TensorRT optimization for the bundled 17-class model is available through
-`scripts/optimize_frnet_onnx.py`. The script needs Python `onnx` at conversion time. The resulting
-ONNX uses the CUDA max pooling plugin loaded by the node. Launch with `use_cuda_graph:=true` to
+`scripts/optimize_frnet_onnx.py`. The script needs Python `onnx` and `numpy` at conversion time.
+It folds all 15 BatchNormalization layers, rewrites the frustum count to `Shape(voxel_coors)[0]`,
+and fuses grid-to-point gather/add/ReLU/max-pooling (`FrnetGatherAddReluPool`), grid-level
+`mlps.0` gather-add (`FrnetGatherAdd`), zero-copy 5-input Tensor Core GEMM (`FrnetConcatGemmRelu`),
+residual Tensor Core GEMM (`FrnetGemmReluAdd`), and warp-level frustum atomic max pooling
+(`FrnetFrustumAtomicMax`, backward compatible with earlier `frnet_frustum_max.onnx`). All custom
+plugins are registered in `liblidar_frnet_ros1_cuda_lib.so`. Launch with `use_cuda_graph:=true` to
 enable CUDA Graph for consecutive frames with the same input shapes and buffer addresses.
 [nuScenes sample](../../samples/nuscenes_scene_0916/README.md#完整补点和-cuda-graph)
