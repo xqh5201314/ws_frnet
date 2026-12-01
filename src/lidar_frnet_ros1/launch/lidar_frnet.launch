@@ -38,5 +38,10 @@
     pkg="rviz" type="rviz" name="lidar_frnet_rviz" output="screen"
     args="-d '$(find lidar_frnet_ros1)/config/lidar_frnet.rviz' -f '$(arg rviz_fixed_frame)'">
     <env name="DISABLE_ROS1_EOL_WARNINGS" value="1" />
+    <!-- Prevent Qt5 HiDPI auto-scaling from desyncing OGRE 1.9 GLX viewports on resize/drag/fullscreen. -->
+    <env name="QT_AUTO_SCREEN_SCALE_FACTOR" value="0" />
+    <env name="QT_ENABLE_HIGHDPI_SCALING" value="0" />
+    <env name="QT_SCALE_FACTOR" value="1" />
+    <env name="QT_SCREEN_SCALE_FACTORS" value="" />
   </node>
 </launch>
